@@ -324,6 +324,16 @@ static bool akiko_inited;
 static volatile int mediachanged, mediacheckcounter;
 static volatile int frame2counter;
 
+/* Deterministic mode (netplay, recordings): everything the emulated machine
+ * can see of the CD drive must depend on emulated time only. The host threads
+ * still play the audio, but they no longer decide when a track has started or
+ * ended, which position the drive reports, or when a data sector is ready.
+ * Audio always plays 75 sectors per second. */
+static int det_audio_active, det_audio_start, det_audio_end, det_audio_pos;
+static float det_audio_counter;
+/* same start delay as the host audio thread uses (see statusfunc) */
+#define DET_AUDIO_START_DELAY 10
+
 static smp_comm_pipe requests;
 static volatile int akiko_thread_running;
 static uae_sem_t akiko_sem, sub_sem;
@@ -365,6 +375,7 @@ static void cdaudiostop (void)
 	cdrom_audiotimeout = 0;
 	cdrom_paused = 0;
 	cdrom_playing = 0;
+	det_audio_active = 0;
 	write_comm_pipe_u32 (&requests, 0x0104, 1);
 }
 
@@ -411,7 +422,10 @@ static int statusfunc (int status)
 	if (status == -1)
 		return 0;
 	if (status == -2)
-		return 10;
+		return DET_AUDIO_START_DELAY;
+	/* called from host threads: see det_audio_handler */
+	if (uae_deterministic_mode ())
+		return 0;
 #if 1
 	if (cdrom_audiostatus != status) {
 		if (status == AUDIO_STATUS_IN_PROGRESS) {
@@ -436,7 +450,8 @@ static void cdaudioplay_do (void)
 	if (unitnum < 0)
 		return;
 	sys_command_cd_pause (unitnum, 0);
-	sys_command_cd_play (unitnum, startlsn, endlsn, scan, statusfunc, subfunc);
+	sys_command_cd_play (unitnum, startlsn, endlsn, scan, statusfunc,
+		uae_deterministic_mode () ? NULL : subfunc);
 }
 
 static bool isaudiotrack (int startlsn)
@@ -472,6 +487,50 @@ static struct cd_toc *get_track (int startlsn)
 	return NULL;
 }
 
+static void det_audio_play (int startlsn, int endlsn)
+{
+	det_audio_start = startlsn;
+	det_audio_end = endlsn;
+	det_audio_pos = startlsn - DET_AUDIO_START_DELAY;
+	det_audio_counter = (float)maxvpos * vblank_hz / 75.0;
+	det_audio_active = 1;
+}
+
+/* called once per line in deterministic mode: moves the audio position and
+ * tells the emulated drive when the track has ended */
+static void det_audio_handler (void)
+{
+	if (!det_audio_active || !cdrom_playing || cdrom_paused)
+		return;
+	det_audio_counter--;
+	if (det_audio_counter > 0)
+		return;
+	det_audio_counter += (float)maxvpos * vblank_hz / 75.0;
+
+	/* nothing to play (the host thread never reports an end then either) */
+	if (det_audio_end >= 0 && det_audio_end <= det_audio_start - DET_AUDIO_START_DELAY)
+		return;
+
+	bool finished = false;
+	if (det_audio_pos >= det_audio_start) {
+		if (!isaudiotrack (&cdrom_toc_cd_buffer, det_audio_pos)) {
+			finished = true;
+		} else if (cdrom_flags & CDFLAG_SUBCODE) {
+			uae_u8 subbuf[SUB_CHANNEL_SIZE];
+			if (sys_command_cd_subcode (unitnum, subbuf, det_audio_pos))
+				subfunc (subbuf, 1);
+		}
+	}
+	det_audio_pos++;
+	if (det_audio_end >= 0 && det_audio_pos >= det_audio_end)
+		finished = true;
+	if (finished) {
+		det_audio_active = 0;
+		cdrom_audiostatus = AUDIO_STATUS_PLAY_COMPLETE;
+		cdrom_audiotimeout = -1;
+	}
+}
+
 static int last_play_end;
 static int cd_play_audio (int startlsn, int endlsn, int scan)
 {
@@ -495,6 +554,7 @@ static int cd_play_audio (int startlsn, int endlsn, int scan)
 	last_play_end = endlsn;
 	cdrom_audiotimeout = 10;
 	cdrom_paused = 0;
+	det_audio_play (startlsn, endlsn);
 	write_comm_pipe_u32 (&requests, 0x0110, 0);
 	write_comm_pipe_u32 (&requests, startlsn, 0);
 	write_comm_pipe_u32 (&requests, endlsn, 0);
@@ -513,9 +573,19 @@ static int cd_qcode (uae_u8 *d)
 		memset (d, 0, 11);
 	last_play_pos = 0;
 	buf = qcode_buf;
+	int valid = qcode_valid;
+	if (uae_deterministic_mode ()) {
+		/* the emulated position, not the one of the host audio thread */
+		valid = 0;
+		if (det_audio_active) {
+			int pos = det_audio_pos < det_audio_start ? det_audio_start : det_audio_pos;
+			valid = sys_command_cd_qcode (unitnum, buf, pos);
+			buf[1] = cdrom_paused ? AUDIO_STATUS_PAUSED : AUDIO_STATUS_IN_PROGRESS;
+		}
+	}
 	as = buf[1];
 	buf[2] = 0x80;
-	if (!qcode_valid)
+	if (!valid)
 		return 0;
 	if (cdrom_audiostatus != AUDIO_STATUS_IN_PROGRESS && cdrom_audiostatus != AUDIO_STATUS_PAUSED)
 		return 0;
@@ -1066,6 +1136,26 @@ static void cdrom_run_read (void)
 			break;
 	}
 	sector = cdrom_current_sector = cdrom_data_offset + cdrom_sector_counter;
+	if (uae_deterministic_mode ()) {
+		/* read the sector right now instead of skipping it when the host
+		 * thread has not buffered it yet */
+		uae_u8 buf[2352];
+
+		if (!is_valid_data_sector (sector) || sys_command_cd_rawread (unitnum, buf, sector, 1, 2352) <= 0)
+			return;
+		buf[0] = 0;
+		buf[1] = 0;
+		buf[2] = 0;
+		buf[3] = cdrom_sector_counter & 31;
+		for (i = 0; i < 2352; i++)
+			put_byte (cdrom_addressdata + seccnt * 4096 + i, buf[i]);
+		for (i = 0; i < 73 * 2; i++)
+			put_byte (cdrom_addressdata + seccnt * 4096 + 0xc00 + i, 0);
+		cdrom_pbx &= ~(1 << seccnt);
+		set_status (CDINTERRUPT_PBX);
+		cdrom_sector_counter++;
+		return;
+	}
 	sec = sector - sector_buffer_sector_1;
 	if (sector_buffer_sector_1 >= 0 && sec >= 0 && sec < SECTOR_BUFFER_SIZE) {
 		if (sector_buffer_info_1[sec] != 0xff && sector_buffer_info_1[sec] != 0) {
@@ -1121,6 +1211,8 @@ static void akiko_handler (bool framesync)
 		cdrom_audiotimeout--;
 	if (cdrom_audiotimeout == 1) { // play start
 		cdrom_playing = 1;
+		if (uae_deterministic_mode () && det_audio_active)
+			cdrom_audiostatus = AUDIO_STATUS_IN_PROGRESS;
 		//cdrom_start_return_data (cdrom_playend_notify (0));
 		cdrom_audiotimeout = 0;
 	}
@@ -1146,6 +1238,31 @@ static void akiko_handler (bool framesync)
 	if (cdrom_toc_counter >= 0 && !cdrom_command_active && framesync) {
 		if (cdrom_start_return_data (-1)) {
 			cdrom_start_return_data (cdrom_return_toc_entry ());
+		}
+	}
+}
+
+/* has a CD been inserted or removed? */
+static void akiko_check_media (void)
+{
+	mediacheckcounter = 312 * 50 * 2;
+	int media = sys_command_ismedia (unitnum, 1);
+	if (media < 0) {
+		write_log (_T("CD32: device unit %d lost\n"), unitnum);
+		media = lastmediastate = cdrom_disk = 0;
+		mediachanged = 1;
+		cdaudiostop_do ();
+	} else if (media != lastmediastate) {
+		if (!media && lastmediastate > 1) {
+			// ignore missing media if statefile restored with cd present
+			if (lastmediastate == 2)
+				write_log (_T("CD32: CD missing but statefile was stored with CD inserted: faking media present\n"));
+			lastmediastate = 3;
+		} else {
+			write_log (_T("CD32: media changed = %d\n"), media);
+			lastmediastate = cdrom_disk = media;
+			mediachanged = 1;
+			cdaudiostop_do ();
 		}
 	}
 }
@@ -1218,6 +1335,12 @@ void AKIKO_hsync_handler (void)
 	if (mediacheckcounter > 0)
 		mediacheckcounter--;
 
+	if (uae_deterministic_mode ()) {
+		if (mediacheckcounter <= 0)
+			akiko_check_media ();
+		det_audio_handler ();
+	}
+
 	akiko_internal ();
 	akiko_handler (framesync);
 }
@@ -1256,6 +1379,13 @@ static void *akiko_thread (void *null)
 			}
 		}
 
+		if (uae_deterministic_mode ()) {
+			/* this thread only passes play, pause and stop on to the host
+			 * audio; the rest is done in AKIKO_hsync_handler */
+			sleep_millis (10);
+			continue;
+		}
+
 		if (frame2counter <= 0) {
 			frame2counter = 312 * 50 / 2;
 			if (unitnum >= 0 && sys_command_cd_qcode (unitnum, qcode_buf)) {
@@ -1263,28 +1393,8 @@ static void *akiko_thread (void *null)
 			}
 		}
 
-		if (mediacheckcounter <= 0) {
-			mediacheckcounter = 312 * 50 * 2;
-			int media = sys_command_ismedia (unitnum, 1);
-			if (media < 0) {
-				write_log (_T("CD32: device unit %d lost\n"), unitnum);
-				media = lastmediastate = cdrom_disk = 0;
-				mediachanged = 1;
-				cdaudiostop_do ();
-			} else if (media != lastmediastate) {
-				if (!media && lastmediastate > 1) {
-					// ignore missing media if statefile restored with cd present
-					if (lastmediastate == 2)
-						write_log (_T("CD32: CD missing but statefile was stored with CD inserted: faking media present\n"));
-					lastmediastate = 3;
-				} else {
-					write_log (_T("CD32: media changed = %d\n"), media);
-					lastmediastate = cdrom_disk = media;
-					mediachanged = 1;
-					cdaudiostop_do ();
-				}
-			}
-		}
+		if (mediacheckcounter <= 0)
+			akiko_check_media ();
 
 		uae_sem_wait (&akiko_sem);
 		sector = cdrom_current_sector;
@@ -1702,6 +1812,7 @@ void akiko_reset (void)
 	}
 	akiko_cdrom_free ();
 	mediacheckcounter = 0;
+	det_audio_active = 0;
 	akiko_inited = false;
 }
 
@@ -1883,6 +1994,9 @@ void restore_akiko_finish (void)
 	write_comm_pipe_u32 (&requests, 0x0104, 1); // stop
 	write_comm_pipe_u32 (&requests, 0x0103, 1); // unpause
 	if (cdrom_playing && isaudiotrack (last_play_pos)) {
+		det_audio_play (last_play_pos, last_play_end);
+		if (uae_deterministic_mode ())
+			cdrom_audiostatus = AUDIO_STATUS_IN_PROGRESS;
 		write_comm_pipe_u32 (&requests, 0x0103, 1); // unpause
 		write_comm_pipe_u32 (&requests, 0x0110, 0); // play
 		write_comm_pipe_u32 (&requests, last_play_pos, 0);

@@ -750,7 +750,7 @@ int sys_command_cd_pause (int unitnum, int paused)
 {
 	if (failunit (unitnum))
 		return -1;
-	if (!getsem (unitnum))
+	if (!getsem (unitnum, uae_deterministic_mode () != 0))
 		return 0;
 	int v;
 	if (state[unitnum].device_func->pause == NULL) {
@@ -770,7 +770,7 @@ void sys_command_cd_stop (int unitnum)
 {
 	if (failunit (unitnum))
 		return;
-	if (!getsem (unitnum))
+	if (!getsem (unitnum, uae_deterministic_mode () != 0))
 		return;
 	if (state[unitnum].device_func->stop == NULL) {
 		int as = audiostatus (unitnum);
@@ -816,7 +816,7 @@ int sys_command_cd_play (int unitnum, int startlsn, int endlsn, int scan, play_s
 	int v;
 	if (failunit (unitnum))
 		return 0;
-	if (!getsem (unitnum))
+	if (!getsem (unitnum, uae_deterministic_mode () != 0))
 		return 0;
 	if (state[unitnum].device_func->play == NULL)
 		v = sys_command_cd_play (unitnum, startlsn, endlsn, scan);
@@ -832,7 +832,7 @@ uae_u32 sys_command_cd_volume (int unitnum, uae_u16 volume_left, uae_u16 volume_
 	int v;
 	if (failunit (unitnum))
 		return 0;
-	if (!getsem (unitnum))
+	if (!getsem (unitnum, uae_deterministic_mode () != 0))
 		return 0;
 	if (state[unitnum].device_func->volume == NULL)
 		v = -1;
@@ -860,13 +860,41 @@ int sys_command_cd_qcode (int unitnum, uae_u8 *buf)
 	return v;
 };
 
+/* read qcode of a given position (images only) */
+int sys_command_cd_qcode (int unitnum, uae_u8 *buf, int sector)
+{
+	int v = 0;
+	if (failunit (unitnum))
+		return 0;
+	if (!getsem (unitnum, true))
+		return 0;
+	if (state[unitnum].device_func->qcode)
+		v = state[unitnum].device_func->qcode (unitnum, buf, sector);
+	freesem (unitnum);
+	return v;
+}
+
+/* read interleaved subchannels of a given position (images only) */
+int sys_command_cd_subcode (int unitnum, uae_u8 *buf, int sector)
+{
+	int v = 0;
+	if (failunit (unitnum))
+		return 0;
+	if (!getsem (unitnum, true))
+		return 0;
+	if (state[unitnum].device_func == &devicefunc_cdimage)
+		v = cdimage_get_subcode (unitnum, buf, sector);
+	freesem (unitnum);
+	return v;
+}
+
 /* read table of contents */
 int sys_command_cd_toc (int unitnum, struct cd_toc_head *toc)
 {
 	int v;
 	if (failunit (unitnum))
 		return 0;
-	if (!getsem (unitnum))
+	if (!getsem (unitnum, uae_deterministic_mode () != 0))
 		return 0;
 	if (state[unitnum].device_func->toc == NULL) {
 		uae_u8 buf[4 + 8 * 103];
@@ -912,7 +940,7 @@ int sys_command_cd_rawread (int unitnum, uae_u8 *data, int block, int size, int 
 	int v;
 	if (failunit (unitnum))
 		return -1;
-	if (!getsem (unitnum))
+	if (!getsem (unitnum, uae_deterministic_mode () != 0))
 		return 0;
 	if (state[unitnum].device_func->rawread == NULL) {
 		uae_u8 cmd[12] = { 0xbe, 0, block >> 24, block >> 16, block >> 8, block >> 0, size >> 16, size >> 8, size >> 0, 0x10, 0, 0 };
@@ -987,7 +1015,7 @@ int sys_command_ismedia (int unitnum, int quick)
 		return -1;
 	if (st->delayed)
 		return 0;
-	if (!getsem (unitnum))
+	if (!getsem (unitnum, uae_deterministic_mode () != 0))
 		return 0;
 	if (state[unitnum].device_func->ismedia == NULL) {
 		uae_u8 cmd[6] = { 0, 0, 0, 0, 0, 0 };

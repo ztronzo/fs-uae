@@ -371,6 +371,22 @@ static void dosub (struct cdunit *cdu, uae_u8 *subbuf)
 	cdu->cdda_subfunc (subbuf2, 1);
 }
 
+/* what the play thread would pass to its subchannel callback for this sector */
+int cdimage_get_subcode (int unitnum, uae_u8 *buf, int sector)
+{
+	struct cdunit *cdu = unitisopen (unitnum);
+	if (!cdu)
+		return 0;
+	uae_u8 subbuf[SUB_CHANNEL_SIZE];
+	memset (subbuf, 0, SUB_CHANNEL_SIZE);
+	int tsector = sector;
+	struct cdtoc *t = findtoc (cdu, &tsector, false);
+	if (t)
+		getsub_deinterleaved (subbuf, cdu, t, sector);
+	sub_to_interleaved (subbuf, buf);
+	return 1;
+}
+
 static int setstate (struct cdunit *cdu, int state)
 {
 	cdu->cdda_play_state = state;
