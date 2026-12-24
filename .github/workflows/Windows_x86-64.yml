@@ -61,7 +61,7 @@ jobs:
           fetch-depth: 0
 
       - name: Cache dependencies
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         id: build_env_cache
         with:
           path: build/env/_prefix
@@ -72,6 +72,14 @@ jobs:
         run: |
           build/env/setup
 
+      # Saved right away: also there for the next try when the build itself fails
+      - name: Save dependencies
+        if: steps.build_env_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/env/_prefix
+          key: ${{ steps.build_env_cache.outputs.cache-primary-key }}
+
       - name: Bootstrap
         if: hashFiles('fsbuild/bootstrap') != ''
         run: |
@@ -79,6 +87,10 @@ jobs:
 
       - name: Configure
         if: hashFiles('fsbuild/configure') != ''
+        # The code is not ready for the C23 and C++20 that newer compilers default to
+        env:
+          CFLAGS: -g -O2 -std=gnu17
+          CXXFLAGS: -g -O2 -std=gnu++17
         run: |
           build/env/shell fsbuild/configure
 
