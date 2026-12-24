@@ -1,8 +1,10 @@
 name: Windows_x86-64
 
 on:
+  workflow_dispatch:
   push:
     branches:
+      - cd32-netplay-sync
       - fs-uae-3
       - master
       - stable
