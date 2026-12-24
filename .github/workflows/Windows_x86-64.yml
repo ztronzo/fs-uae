@@ -37,6 +37,7 @@ jobs:
             autoconf
             automake
             base-devel
+            dos2unix
             gettext
             git
             libtool
